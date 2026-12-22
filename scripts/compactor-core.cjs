@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
+const { fileURLToPath } = require('node:url');
 const { execFileSync } = require('node:child_process');
 
 const DEFAULT_THRESHOLD_RATIO = 0.90;
@@ -12,7 +13,10 @@ const APP_DIR_CANDIDATES = ['antigravity', 'antigravity-cli', 'antigravity-ide']
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i;
 const TRUNCATED_BYTES_RE = /<truncated\s+(\d+)\s+bytes>/gi;
 const SUBAGENT_SENDER_RE = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
-const FILE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/][^\s"'`<>|*?]+|\/(?:Users|home|workspace|tmp|var|opt|etc)[^\s"'`<>|*?]+)/g;
+const MD_LINK_PATH_RE = /!?\[[^\]]*\]\((file:\/\/\/?[^)\r\n]+|[A-Za-z]:(?:\\|\/(?!\/))[^)\r\n]+|\/(?:Users|home|workspace|tmp|var|opt|etc|mnt|Volumes)\/[^)\r\n]+)\)/gi;
+const FILE_URI_TOKEN_RE = /\bfile:\/\/\/?[^\s"'`<>|*?)}\]]+/gi;
+const WIN_PATH_TOKEN_RE = /(?<![A-Za-z0-9_/@])[A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?:)\]]+/g;
+const POSIX_PATH_TOKEN_RE = /(?<![A-Za-z0-9_:/])\/(?:Users|home|workspace|tmp|var|opt|etc|mnt|Volumes)\/[^\s"'`<>|*?:)\]]+/g;
 
 function isFile(p) {
   try {
@@ -531,7 +535,7 @@ async function measureContextUsage(sessionInput = {}, extraPendingBytes = 0) {
   };
 }
 
-function compressToolOutput({ resultText, toolName, toolArgs, stepIdx, session, usageInfo }) {
+function compressToolOutput({ resultText, toolName, toolCallId, toolArgs, stepIdx, session, usageInfo }) {
   const rawBytes = Buffer.byteLength(resultText || '', 'utf-8');
   if (!resultText || rawBytes < 2048) {
     return null;
@@ -539,7 +543,9 @@ function compressToolOutput({ resultText, toolName, toolArgs, stepIdx, session, 
 
   fs.mkdirSync(session.compactedLogsDir, { recursive: true });
   const safeTool = String(toolName || 'tool').replace(/[^a-zA-Z0-9_-]/g, '_');
-  const fileName = `step_${typeof stepIdx === 'number' ? stepIdx : Date.now()}_${safeTool}.log`;
+  const safeCallId = String(toolCallId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(-12);
+  const idPart = safeCallId ? `_${safeCallId}` : '';
+  const fileName = `step_${typeof stepIdx === 'number' ? stepIdx : Date.now()}${idPart}_${safeTool}.log`;
   const archivePath = path.join(session.compactedLogsDir, fileName);
   fs.writeFileSync(archivePath, resultText, 'utf-8');
 
@@ -636,13 +642,108 @@ function extractConstraintsFromPrompts(userPrompts, workspacePaths) {
   return { constraints: constraints.slice(0, 10), workspaceRuleFiles: ruleFiles };
 }
 
+function normalizeLocalFilePath(rawInput) {
+  if (!rawInput || typeof rawInput !== 'string') return '';
+  let s = cleanArgString(rawInput).trim();
+  if (!s || /[\r\n]/.test(s)) return '';
+
+  // Strip surrounding angle brackets or quotes
+  s = s.replace(/^[<"'`]+|[>"'`]+$/g, '').trim();
+
+  // Strip markdown link line anchors or query strings (e.g. #L86-L94, ?v=123)
+  s = s.replace(/#L?\d+(?:-L?\d+)?$/i, '').replace(/\?[^\s/\\]+$/, '');
+
+  // Strip trailing punctuation while preserving balanced parentheses in filenames like "img (1).png"
+  s = s.replace(/[.,;:!`'"]+$/g, '');
+  while (s.endsWith(')')) {
+    const openCount = (s.match(/\(/g) || []).length;
+    const closeCount = (s.match(/\)/g) || []).length;
+    if (closeCount > openCount) {
+      s = s.slice(0, -1);
+    } else {
+      break;
+    }
+  }
+
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      let stripped = s.replace(/^file:\/\/\/?/i, '');
+      try { stripped = decodeURIComponent(stripped); } catch {}
+      if (!/^[A-Za-z]:/.test(stripped) && !stripped.startsWith('/')) {
+        stripped = '/' + stripped;
+      }
+      s = stripped;
+    }
+  } else if (/^[A-Za-z]:[\\/]/.test(s) && s.includes('%')) {
+    try {
+      const decoded = decodeURIComponent(s);
+      if (isFile(decoded)) s = decoded;
+    } catch {}
+  }
+
+  // Reject non-file URLs or bogus drive prefixes like e:///C:/...
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) || /^[A-Za-z]:\/\//.test(s)) {
+    return '';
+  }
+
+  // Unescape doubled backslashes if coming from raw serialized JSON text
+  if (!isFile(s) && s.includes('\\\\')) {
+    const unescaped = s.replace(/\\\\/g, '\\');
+    if (isFile(unescaped)) s = unescaped;
+  }
+
+  return s.trim();
+}
+
+function isLikelyStandaloneLocalPath(s) {
+  if (!s || typeof s !== 'string' || /[\r\n]/.test(s)) return false;
+  if (/^file:\/\/\/?/i.test(s)) return true;
+  if (/^[A-Za-z]:(?:\\|\/(?!\/))[^:*?"<>|\r\n]+$/.test(s)) return true;
+  if (/^\/(?:Users|home|workspace|tmp|var|opt|etc|mnt|Volumes)\/[^:*?"<>|\r\n]+$/.test(s)) return true;
+  return false;
+}
+
+function extractFilePathsFromText(text) {
+  if (!text || typeof text !== 'string') return [];
+  const candidates = [];
+
+  // 1. Markdown links/images (supports spaces inside parentheses)
+  MD_LINK_PATH_RE.lastIndex = 0;
+  let m;
+  while ((m = MD_LINK_PATH_RE.exec(text)) !== null) {
+    if (m[1]) candidates.push(m[1]);
+  }
+
+  // 2. Bare file:// URIs — blank them out after extraction so "file:///C:/..." is never re-matched as "e:///C:/..."
+  FILE_URI_TOKEN_RE.lastIndex = 0;
+  const textWithoutFileUris = text.replace(FILE_URI_TOKEN_RE, (uri) => {
+    candidates.push(uri);
+    return ' '.repeat(uri.length);
+  });
+
+  // 3. Bare Windows & POSIX paths
+  WIN_PATH_TOKEN_RE.lastIndex = 0;
+  while ((m = WIN_PATH_TOKEN_RE.exec(textWithoutFileUris)) !== null) {
+    candidates.push(m[0]);
+  }
+  POSIX_PATH_TOKEN_RE.lastIndex = 0;
+  while ((m = POSIX_PATH_TOKEN_RE.exec(textWithoutFileUris)) !== null) {
+    candidates.push(m[0]);
+  }
+
+  return candidates;
+}
+
 function collectImagesFromSession(steps, lastCheckpointPos, session) {
   const earlyImages = new Map();
   const recentImages = new Map();
 
   const recordImg = (rawPath, sourceDesc, stepPos) => {
-    const cleaned = cleanArgString(rawPath).trim();
+    const cleaned = normalizeLocalFilePath(rawPath);
     if (!cleaned || !IMAGE_EXT_RE.test(cleaned)) return;
+    if (!isLikelyStandaloneLocalPath(cleaned)) return;
     const norm = toPosixPath(cleaned);
     const key = process.platform === 'win32' ? norm.toLowerCase() : norm;
     const exists = isFile(cleaned);
@@ -651,7 +752,8 @@ function collectImagesFromSession(steps, lastCheckpointPos, session) {
       if (exists) sizeBytes = fs.statSync(cleaned).size || 0;
     } catch {}
     const target = (lastCheckpointPos >= 0 && stepPos <= lastCheckpointPos) ? earlyImages : recentImages;
-    if (!target.has(key)) {
+    const prev = target.get(key);
+    if (!prev || (!prev.exists && exists)) {
       target.set(key, {
         path: cleaned,
         posixPath: norm,
@@ -663,13 +765,27 @@ function collectImagesFromSession(steps, lastCheckpointPos, session) {
     }
   };
 
+  const scanArbitraryString = (str, sourceDesc, stepPos) => {
+    if (!str || typeof str !== 'string') return;
+    const trimmed = cleanArgString(str).trim();
+    if (!trimmed) return;
+    const normWhole = normalizeLocalFilePath(trimmed);
+    if (normWhole && isLikelyStandaloneLocalPath(normWhole) && IMAGE_EXT_RE.test(normWhole)) {
+      recordImg(normWhole, sourceDesc, stepPos);
+      return;
+    }
+    for (const candidate of extractFilePathsFromText(trimmed)) {
+      recordImg(candidate, sourceDesc, stepPos);
+    }
+  };
+
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i];
     const content = typeof st.content === 'string' ? st.content : '';
-    const matches = content.match(FILE_PATH_TOKEN_RE) || [];
-    for (const m of matches) {
-      if (IMAGE_EXT_RE.test(m)) {
-        recordImg(m.replace(/[),.;:`'"]+$/, ''), st.type || 'step', i);
+    // Skip re-scanning our own injected compaction audit directives to avoid echoing report text
+    if (!content.startsWith('[Context Compactor ·')) {
+      for (const candidate of extractFilePathsFromText(content)) {
+        recordImg(candidate, st.type || 'step', i);
       }
     }
     if (Array.isArray(st.tool_calls)) {
@@ -677,17 +793,11 @@ function collectImagesFromSession(steps, lastCheckpointPos, session) {
         const args = tc?.args || {};
         for (const val of Object.values(args)) {
           if (typeof val === 'string') {
-            const cleanedVal = cleanArgString(val);
-            if (IMAGE_EXT_RE.test(cleanedVal)) {
-              recordImg(cleanedVal, `tool:${tc.name}`, i);
-            }
+            scanArbitraryString(val, `tool:${tc.name}`, i);
           } else if (Array.isArray(val)) {
             for (const item of val) {
               if (typeof item === 'string') {
-                const cleanedItem = cleanArgString(item);
-                if (IMAGE_EXT_RE.test(cleanedItem)) {
-                  recordImg(cleanedItem, `tool:${tc.name}`, i);
-                }
+                scanArbitraryString(item, `tool:${tc.name}`, i);
               }
             }
           }
@@ -753,8 +863,12 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
   const userPrompts = [];
   const assistantReplies = [];
   let latestStepsChecklist = [];
-  let latestFocus = '';
+  let checklistUpdatedAtPos = -1;
+  let activeTurnFocus = '';
   let lastUserInputPos = -1;
+  let lastFinalReplyPos = -1;
+  let currentTurnToolCallsCount = 0;
+  let hasFinalReplyInCurrentTurn = false;
   let lastToolCalledName = '';
   const terminalRuns = [];
   const filesTouched = new Map();
@@ -785,6 +899,9 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
     if (type === 'USER_INPUT') {
       lastUserInputPos = i;
       lastToolCalledName = '';
+      activeTurnFocus = '';
+      currentTurnToolCallsCount = 0;
+      hasFinalReplyInCurrentTurn = false;
       if (content.includes('<truncated ') && typeof st.step_index === 'number') {
         const fullUser = readFullStepByIndex(session.transcriptFullPath, st.step_index);
         if (fullUser && typeof fullUser.content === 'string') content = fullUser.content;
@@ -804,12 +921,26 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
 
     if (type === 'PLANNER_RESPONSE') {
       const toolCalls = Array.isArray(st.tool_calls) ? st.tool_calls : [];
-      if (content.trim() && toolCalls.length === 0) {
-        assistantReplies.push({
-          stepIndex: typeof st.step_index === 'number' ? st.step_index : i,
-          isActive,
-          preview: content.replace(/\s+/g, ' ').trim().slice(0, 260)
-        });
+      const stepStatus = typeof st.status === 'string' ? st.status : 'DONE';
+      if (toolCalls.length === 0) {
+        if (content.trim()) {
+          assistantReplies.push({
+            stepIndex: typeof st.step_index === 'number' ? st.step_index : i,
+            isActive,
+            preview: content.replace(/\s+/g, ' ').trim().slice(0, 260)
+          });
+        }
+        if (stepStatus !== 'RUNNING' && stepStatus !== 'CANCELED' && stepStatus !== 'ERROR' && content.trim()) {
+          // A completed non-tool reply ends the active tool loop and clears any transient update_focus text
+          activeTurnFocus = '';
+          lastFinalReplyPos = i;
+          if (i > lastUserInputPos) {
+            hasFinalReplyInCurrentTurn = true;
+          }
+        }
+      } else if (i > lastUserInputPos) {
+        currentTurnToolCallsCount += toolCalls.length;
+        hasFinalReplyInCurrentTurn = false;
       }
 
       // Match GENERIC outputs immediately following this PLANNER_RESPONSE
@@ -832,7 +963,7 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
         }
 
         if (name === 'update_focus' && args.focus) {
-          latestFocus = cleanArgString(args.focus).trim();
+          activeTurnFocus = cleanArgString(args.focus).trim();
         }
 
         if (name === 'update_steps' && args.steps) {
@@ -847,6 +978,7 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
               title: cleanArgString(s.title),
               status: cleanArgString(s.status)
             }));
+            checklistUpdatedAtPos = i;
           }
         }
 
@@ -857,6 +989,7 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
           const exitMatch = /Command exited with code\s+(-?\d+)/i.exec(genericOut);
           const exitCode = exitMatch ? parseInt(exitMatch[1], 10) : (generics[k]?.status === 'ERROR' ? 1 : 0);
           terminalRuns.push({
+            stepPos: i,
             stepIndex: typeof st.step_index === 'number' ? st.step_index : i,
             isActive,
             summary: summary || cmd.slice(0, 72),
@@ -893,7 +1026,7 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
     }
   }
 
-  // If lastUserInput was provided by hook stdin and not yet written to transcript.jsonl
+  // If lastUserInput was provided by hook stdin at turn start and not yet written to transcript.jsonl
   let liveHookStartedNewTurn = false;
   if (session.lastUserInput) {
     const cleanedLive = cleanUserPrompt(session.lastUserInput);
@@ -903,6 +1036,10 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
     ) {
       liveHookStartedNewTurn = true;
       lastUserInputPos = steps.length;
+      lastToolCalledName = '';
+      activeTurnFocus = '';
+      currentTurnToolCallsCount = 0;
+      hasFinalReplyInCurrentTurn = false;
       userPrompts.push({
         turnNumber: userPrompts.length + 1,
         stepIndex: steps.length,
@@ -910,25 +1047,6 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
         createdAt: new Date().toISOString(),
         text: cleanedLive
       });
-    }
-  }
-
-  // Determine whether the latest user request has already received a non-compaction final reply
-  let hasCompletedFinalReplyForLatestTurn = false;
-  if (!liveHookStartedNewTurn && lastUserInputPos >= 0) {
-    for (let i = lastUserInputPos + 1; i < steps.length; i++) {
-      const st = steps[i];
-      if (st.type !== 'PLANNER_RESPONSE') continue;
-      const tcs = Array.isArray(st.tool_calls) ? st.tool_calls : [];
-      const status = typeof st.status === 'string' ? st.status : 'DONE';
-      const txt = (st.content || '').trim();
-      const isOnlyCompactionReport =
-        txt.startsWith('已完成上下文压缩') &&
-        !txt.includes('### ') &&
-        txt.length < 2400;
-      if (tcs.length === 0 && status !== 'RUNNING' && status !== 'CANCELED' && status !== 'ERROR' && txt && !isOnlyCompactionReport) {
-        hasCompletedFinalReplyForLatestTurn = true;
-      }
     }
   }
 
@@ -945,20 +1063,42 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
   const modifiedFilesList = [...filesTouched.values()].filter((f) => f.writes > 0 || f.edits > 0);
   const readOnlyFilesList = [...filesTouched.values()].filter((f) => f.writes === 0 && f.edits === 0);
   const doneSteps = latestStepsChecklist.filter((s) => s.status === 'done').map((s) => s.title);
-  const pendingSteps = latestStepsChecklist.filter((s) => s.status !== 'done' && s.status !== 'skipped')
-    .map((s) => `${s.title} (${s.status})`);
+  // Checklist items are only considered actively pending if no final turn-completion reply occurred after update_steps
+  const checklistIsStillOpen = checklistUpdatedAtPos >= 0 && checklistUpdatedAtPos > lastFinalReplyPos;
+  const pendingSteps = checklistIsStillOpen
+    ? latestStepsChecklist
+        .filter((s) => s.status !== 'done' && s.status !== 'skipped')
+        .map((s) => `${s.title} (${s.status})`)
+    : [];
   const failedCommands = terminalRuns.filter((r) => r.exitCode !== 0);
   const latestCommandRun = terminalRuns.length > 0 ? terminalRuns[terminalRuns.length - 1] : null;
-  const unresolvedLastCommandError = Boolean(latestCommandRun && latestCommandRun.exitCode !== 0 && latestCommandRun.isActive);
+  const unresolvedLastCommandError = Boolean(
+    latestCommandRun &&
+    latestCommandRun.exitCode !== 0 &&
+    latestCommandRun.isActive &&
+    latestCommandRun.stepPos > Math.max(lastUserInputPos, lastFinalReplyPos)
+  );
   const awaitingUserAnswer = lastToolCalledName === 'ask_question';
-  const wasMidTurn = userPrompts.length > 0 && !hasCompletedFinalReplyForLatestTurn;
+  // True mid-turn interruption ONLY when tool execution has already started in the current turn and no final reply has been emitted yet
+  const wasMidTurn = Boolean(
+    !awaitingUserAnswer &&
+    currentTurnToolCallsCount > 0 &&
+    !hasFinalReplyInCurrentTurn
+  );
+  const hasNewPromptAwaitingFirstModelCall = Boolean(
+    !awaitingUserAnswer &&
+    userPrompts.length > 0 &&
+    currentTurnToolCallsCount === 0 &&
+    !hasFinalReplyInCurrentTurn
+  );
   const unfinishedTaskState = {
     hasUnfinishedWork: Boolean(
       !awaitingUserAnswer && (pendingSteps.length > 0 || wasMidTurn || unresolvedLastCommandError)
     ),
+    hasNewPromptAwaitingFirstModelCall,
     hasChecklistPendingSteps: pendingSteps.length > 0,
     pendingSteps,
-    latestFocus: wasMidTurn ? latestFocus : '',
+    latestFocus: wasMidTurn ? activeTurnFocus : '',
     wasMidTurn,
     unresolvedLastCommandError,
     awaitingUserAnswer,
@@ -1021,6 +1161,7 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
       usagePercent: usageInfo.usagePercent,
       thresholdPercent: Math.round(usageInfo.thresholdRatio * 100),
       checkpointCount,
+      nativeCompactTriggered: String(triggerReason || '').startsWith('native_checkpoint'),
       tokenSource: usageInfo.tokenSource,
       modelLabel: usageInfo.modelLabel
     },
@@ -1082,7 +1223,7 @@ function auditSixPoints(usageInfo, triggerReason = 'manual') {
 
 function archiveHeavyActiveLogsDuringCompaction(usageInfo) {
   const { steps, lastCheckpointPos, session } = usageInfo;
-  const archived = [];
+  const newlyArchived = [];
   for (let i = Math.max(0, lastCheckpointPos + 1); i < steps.length; i++) {
     const st = steps[i];
     if (st.type !== 'PLANNER_RESPONSE' || !Array.isArray(st.tool_calls)) continue;
@@ -1092,13 +1233,20 @@ function archiveHeavyActiveLogsDuringCompaction(usageInfo) {
       if (nt === 'PLANNER_RESPONSE' || nt === 'USER_INPUT' || nt === 'CHECKPOINT') break;
       if (nt === 'GENERIC') generics.push(steps[j]);
     }
+    const plannerStepNo = typeof st.step_index === 'number' ? st.step_index : i;
     for (let k = 0; k < st.tool_calls.length && k < generics.length; k++) {
       const tc = st.tool_calls[k];
       const gOut = generics[k]?.content || '';
       if (estimateRawBytes(gOut) >= 6000 && !gOut.includes('[Context Compactor ·')) {
         fs.mkdirSync(session.compactedLogsDir, { recursive: true });
-        const stepNo = typeof st.step_index === 'number' ? st.step_index : i;
-        const logFile = path.join(session.compactedLogsDir, `archived_step_${stepNo}_${tc.name || 'tool'}.log`);
+        const genericStepNo = typeof generics[k]?.step_index === 'number'
+          ? generics[k].step_index
+          : `${plannerStepNo}_${k}`;
+        const safeTool = String(tc.name || 'tool').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const logFile = path.join(
+          session.compactedLogsDir,
+          `archived_step_${plannerStepNo}_call${k}_g${genericStepNo}_${safeTool}.log`
+        );
         if (!isFile(logFile)) {
           // Note: transcript.jsonl may have <truncated N bytes>; pull full step if available
           let fullOut = gOut;
@@ -1109,12 +1257,12 @@ function archiveHeavyActiveLogsDuringCompaction(usageInfo) {
             }
           }
           fs.writeFileSync(logFile, fullOut, 'utf-8');
+          newlyArchived.push(logFile);
         }
-        archived.push(logFile);
       }
     }
   }
-  return archived;
+  return newlyArchived;
 }
 
 function formatSixPointAuditMarkdown(audit) {
@@ -1127,7 +1275,12 @@ function formatSixPointAuditMarkdown(audit) {
     `- **会话 ID**: \`${audit.conversationId || 'unknown'}\` | **模型**: ${m.modelLabel} | **触发原因**: \`${audit.triggerReason}\``
   );
   lines.push(
-    `- **当前上下文状态**: \`${m.currentTokens.toLocaleString()} / ${m.maxContextTokens.toLocaleString()} tokens (${m.usagePercent}%)\`（自动压缩阈值: \`${m.thresholdPercent}%\`，累计原生 Checkpoint 数: \`${m.checkpointCount}\`）`
+    `- **当前上下文状态**: \`${m.currentTokens.toLocaleString()} / ${m.maxContextTokens.toLocaleString()} tokens (${m.usagePercent}%)\`（插件预警压缩阈值: \`${m.thresholdPercent}%\`，累计原生 Checkpoint 数: \`${m.checkpointCount}\`）`
+  );
+  lines.push(
+    m.nativeCompactTriggered
+      ? `- **原生 \`/compact\` 截断状态**: **已触发**（系统原生 \`CHECKPOINT #${m.checkpointCount}\` 已将历史轮次截断为精简摘要，上下文窗口已实际释放）。`
+      : `- **原生 \`/compact\` 截断状态**: **未触发**（受 Antigravity 安全架构限制，插件无法从后台直接调用前端 \`/compact\` 斜杠指令；当前已完成插件级大日志无损归档与 \`PostToolUse\` 实时输出折叠。如需立即截断历史消息释放窗口，可在输入框执行 \`/compact 继续当前任务\`，或待触及 100% 上限时由系统自动执行原生 Checkpoint）。`
   );
   lines.push('');
 
@@ -1199,7 +1352,7 @@ function formatSixPointAuditMarkdown(audit) {
   // 4
   lines.push(`## 4. 大量构建日志、终端输出`);
   lines.push(
-    `- **终端与构建输出统计**: 累计执行命令 **${p.point4_buildAndTerminalLogs.totalCommands}** 次，总输出体量 **${(p.point4_buildAndTerminalLogs.totalOutputBytes / 1024).toFixed(1)} KB**（约 **${p.point4_buildAndTerminalLogs.totalEstTokens.toLocaleString()} tokens**），已无损归档大日志文件 **${p.point4_buildAndTerminalLogs.archivedLogFilesCount}** 个。`
+    `- **终端与构建输出统计**: 累计执行命令 **${p.point4_buildAndTerminalLogs.totalCommands}** 次，终端总输出体量 **${(p.point4_buildAndTerminalLogs.totalOutputBytes / 1024).toFixed(1)} KB**（约 **${p.point4_buildAndTerminalLogs.totalEstTokens.toLocaleString()} tokens**），\`compacted_logs/\` 当前共无损归档大型终端/工具输出文件 **${p.point4_buildAndTerminalLogs.archivedLogFilesCount}** 个。`
   );
   if (p.point4_buildAndTerminalLogs.heaviestRuns.length > 0) {
     lines.push(`- **体量最大的终端调用**:`);

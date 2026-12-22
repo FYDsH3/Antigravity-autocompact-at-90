@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "context-compactor",
   "displayName": "Context Compactor · 90% 智能上下文压缩",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "当上下文窗口占用达到 90% 时自动执行上下文压缩与大日志折叠，并在每次压缩完成后自动核查并汇报当前对话的 6 项关键上下文内容，支持任务中途压缩后无缝自动续接未完成任务。",
   "logo": "assets/logo.svg",
   "author": {

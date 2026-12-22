@@ -1,7 +1,7 @@
 # Antigravity autocompact at 90%
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-1.0.0-38bdf8.svg)](https://github.com/FYDsH3/Antigravity-autocompact-at-90/releases)
+[![Version](https://img.shields.io/badge/version-1.0.1-38bdf8.svg)](https://github.com/FYDsH3/Antigravity-autocompact-at-90/releases)
 [![Platform](https://img.shields.io/badge/Antigravity-App%20%7C%20CLI%20%7C%20IDE-818cf8.svg)](https://antigravity.google)
 
 专为 **Google Antigravity** 打造的 **90% 阈值自动上下文压缩、六维完整性核查与任务中途自动续接插件**（插件 ID：`context-compactor`）。
@@ -16,7 +16,11 @@
 - **精确 Token 水位监测**：优先通过本机 Antigravity Language Server (`GetCascadeTrajectoryGeneratorMetadata`) 获取实时 `estimatedTokensUsed / maxContextTokens`，离线或 CLI 模式下自动回退至 `transcript.jsonl` Token 计量。
 - **`PreInvocation` 全阶段即时响应**：不仅在新回合开头检查，在**多步连续工具调用的任意中间步**一旦跨过 **90%**（默认 `0.90`），立即执行大日志归档与结构化检查点快照 `scratch/compaction_checkpoint_latest.md`。
 - **`PostToolUse` 实时大输出折叠 (`overwriteResult`)**：在上下文达到高水位（`≥ 90%`，或 `≥ 80%` 且单次终端输出 `> 20 KB`）时，自动把冗长的构建/终端/读取输出无损归档至 `scratch/compacted_logs/`，并在活跃上下文中替换为仅含退出码、错误告警行与首尾摘要的精简块（体积平均缩减约 80%）。
-- **原生 `/compact` (`CHECKPOINT`) 自动联动**：无论通过 `/compact 继续当前任务` 手动压缩，还是触发系统底层自动 Checkpoint，插件都会在压缩完成后第一时间自动核查并汇报 6 项内容。
+- **原生 `/compact` (`CHECKPOINT`) 自动联动与架构边界说明**：
+  - **重要机制说明**：Antigravity 的 `/compact` 属于前端输入框专属斜杠指令（系统安全边界禁止后台插件、Hooks 或 RPC 直接代敲 `/compact` 截断内存历史；系统内置的原生自动截断固定在模型 `maxContextTokens` 100% 处触发）。
+  - 因此本插件采用**双阶协同机制**：
+    1. **90% 阈值阶段（插件级实时压缩与预归档）**：开启 `PostToolUse` `overwriteResult` 实时折叠后续大型终端/文件读取输出（直接削减进入上下文窗口的新增 Token），同时无损归档活跃大日志、输出 6 项核查快照，并提示可按需粘贴 `/compact 继续当前任务`。
+    2. **原生 `/compact` / 100% 自动 `CHECKPOINT` 阶段（历史截断后全量核查）**：一旦检测到原生 `CHECKPOINT` 完成（历史 Token 实际大幅释放），插件第一时间自动核查压缩后状态、汇报 6 项内容并无缝继续未完成任务。
 
 ### 2. 压缩后 6 项强制核查与汇报
 每次压缩完成后，Agent 会明确告知用户 **“已完成上下文压缩”**，并逐项汇报以下 **6 点在当前对话中的具体内容**：

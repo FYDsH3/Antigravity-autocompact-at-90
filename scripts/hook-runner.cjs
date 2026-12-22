@@ -50,24 +50,43 @@ function describeUnfinishedWork(unfinished) {
 
 function buildPostCompactionDirective(compactionResult, modeLabel) {
   const { usageInfo, audit, markdownReport, checkpointFilePath, newlyArchivedLogs } = compactionResult;
-  const archiveNote = newlyArchivedLogs.length > 0
-    ? `本次已自动无损归档 ${newlyArchivedLogs.length} 份大型工具/终端输出日志。`
-    : '已完成活跃上下文快照归档与全量 6 维核查。';
+  const totalArchivedCount = Number(audit?.sixPoints?.point4_buildAndTerminalLogs?.archivedLogFilesCount) || 0;
+  let archiveNote;
+  if (newlyArchivedLogs.length > 0 && newlyArchivedLogs.length === totalArchivedCount) {
+    archiveNote = `本次已自动无损归档 ${newlyArchivedLogs.length} 份大型工具/终端输出日志（compacted_logs/ 当前共 ${totalArchivedCount} 个文件）。`;
+  } else if (newlyArchivedLogs.length > 0) {
+    archiveNote = `本次新增无损归档 ${newlyArchivedLogs.length} 份大型工具/终端输出日志（compacted_logs/ 累计共 ${totalArchivedCount} 个文件）。`;
+  } else if (totalArchivedCount > 0) {
+    archiveNote = `已完成活跃上下文快照归档与全量 6 维核查（compacted_logs/ 累计已归档 ${totalArchivedCount} 个文件）。`;
+  } else {
+    archiveNote = '已完成活跃上下文快照归档与全量 6 维核查。';
+  }
   const cpLink = toFileMarkdownLink(checkpointFilePath, 'compaction_checkpoint_latest.md');
   const unfinished = audit?.unfinishedTaskState;
   const hasUnfinished = Boolean(unfinished?.hasUnfinishedWork);
+  const hasNewPromptAtTurnStart = Boolean(unfinished?.hasNewPromptAwaitingFirstModelCall);
   const unfinishedSummary = describeUnfinishedWork(unfinished);
+
+  const isNativeCheckpoint = Boolean(audit?.metrics?.nativeCompactTriggered);
+  const modeClarification = isNativeCheckpoint
+    ? `本次为系统原生上下文压缩（CHECKPOINT #${audit.metrics.checkpointCount}），历史对话轮次已实际截断释放。`
+    : `注意：本次为 90% 阈值插件级日志折叠与检查点归档（Antigravity 限制插件直接触发前端原生 /compact 指令，历史轮次尚未被原生截断；汇报时请如实说明当前已完成 90% 阈值日志归档与实时输出折叠，如需立即释放历史上下文可输入 \`/compact 继续当前任务\`，或由系统在 100% 上限时自动截断）。`;
 
   const lines = [
     `[Context Compactor · ${modeLabel}]`,
     `当前上下文状态: ${usageInfo.currentTokens.toLocaleString()} / ${usageInfo.maxContextTokens.toLocaleString()} tokens (${usageInfo.usagePercent}%)，阈值 ${Math.round(usageInfo.thresholdRatio * 100)}%。`,
     `${archiveNote} 结构化检查点已保存至 ${cpLink}。`,
-    `【强制响应要求 1 — 汇报压缩与 6 项核查】请在回复中明确告诉用户“已完成上下文压缩”，并清晰列出以下 6 点在当前对话中的具体内容（保留可点击的 file:/// 链接）。`
+    modeClarification,
+    `【强制响应要求 1 — 汇报压缩与 6 项核查】请在回复中明确告诉用户“已完成上下文压缩”，如实注明原生 \`/compact\` 截断状态，并清晰列出以下 6 点在当前对话中的具体内容（保留可点击的 file:/// 链接）。`
   ];
 
   if (hasUnfinished) {
     lines.push(
       `【强制响应要求 2 — 无缝自动继续未完成任务（严禁停顿！）】检测到本次上下文压缩发生在任务执行过程中（${unfinishedSummary}）。在输出上述 6 点汇报的同时或紧接其后，**严禁停下来等待用户确认**，必须在同一回合内立即调用下一步所需的工具，自动继续执行直至完成当前未完成的全部任务！`
+    );
+  } else if (hasNewPromptAtTurnStart) {
+    lines.push(
+      `【响应提示】上一轮任务已正常结束；汇报完上述 6 点压缩核查内容后，请在同一回合继续直接响应并处理用户刚刚发送的最新指令。`
     );
   } else {
     lines.push(
@@ -123,13 +142,14 @@ async function handleHook() {
     const shouldFoldAtThreshold = usage.reachedThreshold && resultBytes >= usage.cfg.foldToolOutputThresholdBytes;
     const shouldProactiveFoldHugeLog =
       usage.usageRatio >= usage.cfg.proactiveFoldRatio &&
-      toolName === 'run_command' &&
+      (toolName === 'run_command' || toolName === 'read_file') &&
       resultBytes >= 20000;
 
     if (shouldFoldAtThreshold || shouldProactiveFoldHugeLog) {
       const compressed = compressToolOutput({
         resultText,
         toolName,
+        toolCallId: input.toolCall?.id || '',
         toolArgs: input.toolCall?.args || {},
         stepIdx: input.stepIdx,
         session: usage.session,
