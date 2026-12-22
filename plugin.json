@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "context-compactor",
+  "displayName": "Context Compactor · 90% 智能上下文压缩",
+  "version": "1.0.0",
+  "description": "当上下文窗口占用达到 90% 时自动执行上下文压缩与大日志折叠，并在每次压缩完成后自动核查并汇报当前对话的 6 项关键上下文内容，支持任务中途压缩后无缝自动续接未完成任务。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "FYDsH3",
+    "url": "https://github.com/FYDsH3"
+  },
+  "homepage": "https://github.com/FYDsH3/Antigravity-autocompact-at-90",
+  "repository": "https://github.com/FYDsH3/Antigravity-autocompact-at-90",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "context",
+    "compact",
+    "autocompact",
+    "token",
+    "checkpoint"
+  ],
+  "suggestedPrompts": [
+    "检查当前对话的上下文占用率，并执行上下文压缩与 6 项内容核查汇报",
+    "查看当前对话如果触发 90% 自动压缩，6 项检查点分别包含什么内容",
+    "从已压缩的历史记录或归档日志中恢复早期聊天细节与完整终端输出"
+  ]
+}
